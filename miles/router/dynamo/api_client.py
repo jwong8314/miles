@@ -1,9 +1,13 @@
+import asyncio
 import json
 import re
 from collections.abc import AsyncIterable, AsyncIterator
+from functools import partial
 from typing import Any
 
-from miles.utils.http_utils import ResponseDecodeError
+import httpx
+
+from miles.utils.http_utils import ResponseDecodeError, post
 
 _NEWLINE = re.compile(b"\r\n|\r|\n")
 
@@ -56,6 +60,8 @@ async def _generate_events(chunks: AsyncIterable[bytes], *, max_event_bytes: int
         if not isinstance(meta, dict):
             raise GenerateProtocolError("response is missing meta_info")
         finish = meta.get("finish_reason")
+        if finish is not None and not isinstance(finish, dict):
+            raise GenerateProtocolError("invalid native finish_reason")
         if isinstance(finish, dict) and isinstance(status := finish.get("status_code"), int) and status >= 400:
             _raise_generate_error(finish, status_code=status)
         terminal = meta.get("finish_reason") is not None
@@ -103,3 +109,108 @@ async def _sse_events(chunks: AsyncIterable[bytes], *, max_event_bytes: int) -> 
         buffer, data = b"", []
     if buffer or data:
         raise RetryableGenerateError("incomplete SSE event")
+
+
+def _waiting_for_workers(response: httpx.Response) -> bool:
+    # Native Dynamo briefly has no model during startup or when the last worker leaves.
+    if response.status_code != 404:
+        return False
+    try:
+        body = response.json()
+    except ValueError:
+        return False
+    return isinstance(body, dict) and body.get("error") == {"message": "no generate-capable model is registered"}
+
+
+async def post_generate(args, url: str, payload: dict, *, headers=None, tokenizer) -> dict:
+    config = args.dynamo_config
+    if config is None:
+        return await post(url, payload, headers=headers)
+    headers = dict(headers or {})
+    if api_key := args.sglang.common_value("api_key"):
+        headers["Authorization"] = f"Bearer {api_key}"
+    result = await post(
+        url,
+        {**payload, "stream": True},
+        headers=headers,
+        response_decoder=partial(decode_response, timeout_seconds=config.request_timeout_seconds),
+        response_timeout=config.request_timeout_seconds,
+        retry_status=_waiting_for_workers,
+    )
+
+    ids = result["output_ids"]
+    if payload.get("return_logprob") and len(result["meta_info"].get("output_token_logprobs") or []) != len(ids):
+        raise GenerateProtocolError("requested logprobs are missing for generated tokens")
+    if "text" not in result:
+        # Some native workers return only token IDs. Decode the complete sequence so
+        # byte-level tokens split across SSE events can form a single character.
+        params = payload.get("sampling_params", {})
+        finish = result["meta_info"]["finish_reason"]
+        matched = finish.get("matched")
+        keep_stop = params.get("no_stop_trim", False)
+        text_ids = ids[:-1] if not keep_stop and ids and ids[-1] == matched else ids
+        text = tokenizer.decode(
+            text_ids,
+            skip_special_tokens=params.get("skip_special_tokens", True),
+            spaces_between_special_tokens=params.get("spaces_between_special_tokens", True),
+        )
+        if isinstance(matched, str) and matched and (pos := text.find(matched)) >= 0:
+            text = text[: pos + len(matched)] if keep_stop else text[:pos]
+        result["text"] = text
+    return result
+
+
+async def decode_response(response: httpx.Response, *, timeout_seconds: float) -> dict:
+    if response.headers.get("content-type", "").split(";")[0].strip().lower() != "text/event-stream":
+        raise GenerateProtocolError("expected text/event-stream")
+    texts, ids = [], []
+    arrays = {}
+    request_id = None
+    final = None
+    async with asyncio.timeout(timeout_seconds):
+        async for event in _generate_events(response.aiter_bytes(), max_event_bytes=8 * 1024 * 1024):
+            meta = event["meta_info"]
+            if request_id is not None and meta.get("id") != request_id:
+                raise GenerateProtocolError("request identity changed within the stream")
+            request_id = meta.get("id")
+            if not request_id or not isinstance(event.get("output_ids"), list):
+                raise GenerateProtocolError("missing native response identity or tokens")
+            if "text" in event and not isinstance(event["text"], str):
+                raise GenerateProtocolError("invalid native response text")
+            chunk_ids = event["output_ids"]
+            if (meta.get("finish_reason") or {}).get("type") == "abort":
+                # sglang-miles abort echoes cumulative text/logprobs, even in incremental mode.
+                pairs = meta.get("output_token_logprobs", [])
+                if len(pairs) != meta.get("completion_tokens"):
+                    raise GenerateProtocolError("aborted response has incomplete token logprobs")
+                ids = [pair[1] for pair in pairs]
+                texts = [event.get("text")]
+                arrays = {}
+                final = event
+                continue
+            pairs = meta.get("output_token_logprobs")
+            if pairs is not None and (len(pairs) != len(chunk_ids) or [pair[1] for pair in pairs] != chunk_ids):
+                raise GenerateProtocolError("incremental tokens and logprobs disagree")
+            ids.extend(chunk_ids)
+            texts.append(event.get("text"))
+            if meta.get("completion_tokens") != len(ids):
+                raise GenerateProtocolError("expected incremental token output")
+            for name in (
+                "output_token_logprobs",
+                "output_top_logprobs",
+                "output_token_ids_logprobs",
+                "output_token_sampling_mask",
+                "output_token_sampling_logprobs",
+            ):
+                if meta.get(name) is not None:
+                    arrays.setdefault(name, []).extend(meta[name])
+            final = event
+    if final is None:
+        raise GenerateProtocolError("empty generation response")
+    # Version spans and usage are cumulative; token-aligned arrays and text are deltas.
+    result = {**final, "output_ids": ids, "meta_info": {**final["meta_info"], **arrays}}
+    if all(text is not None for text in texts):
+        result["text"] = "".join(texts)
+    else:
+        result.pop("text", None)
+    return result

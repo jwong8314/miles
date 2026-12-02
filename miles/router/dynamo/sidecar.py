@@ -1,5 +1,4 @@
 import json
-import os
 import shlex
 from sglang.srt.server_args import ServerArgs
 from miles.backends.sglang_utils.sglang_config import ServerGroupConfig, SglangConfig
@@ -21,7 +20,7 @@ def sidecar_ports(*, dp_size: int) -> list[PortInfo]:
 def sidecar_env(config, *, api_key: str | None) -> dict[str, str]:
     return runtime_env(
         config,
-        inherited_env=os.environ,
+        inherited_env={},
         options=config.sidecar,
         managed_env={
             "DYN_SGLANG_CONTROLLER_MANAGED": "true",
@@ -75,10 +74,13 @@ def sidecar_overrides(config, *, sglang: SglangConfig, group: ServerGroupConfig,
 
 def sidecar_command(command: str, *, ctx) -> str:
     # Listener addresses are allocated after env_var; env exec preserves the native process lifecycle.
+    system_port = ctx.self_addrs["dynamo_system"].port
+    if system_port > 32767:
+        raise ValueError(f"Dynamo requires a system port at or below 32767, allocated {system_port}")
     return shlex.join(
         [
             "env",
-            f"DYN_SYSTEM_PORT={ctx.self_addrs['dynamo_system'].port}",
+            f"DYN_SYSTEM_PORT={system_port}",
             f"DYN_SYSTEM_HOST={ctx.self_addrs['dynamo_system'].host.strip('[]')}",
             *shlex.split(command),
         ]

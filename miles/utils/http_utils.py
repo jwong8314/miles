@@ -223,7 +223,15 @@ def _next_actor():
 
 
 async def _post(
-    client, url, payload, max_retries=60, action="post", headers=None, response_decoder=None, response_timeout=None
+    client,
+    url,
+    payload,
+    max_retries=60,
+    action="post",
+    headers=None,
+    response_decoder=None,
+    response_timeout=None,
+    retry_status=None,
 ):
     if response_decoder is not None and action != "post":
         raise ResponseDecodeError("response_decoder supports only action='post'")
@@ -259,7 +267,11 @@ async def _post(
 
             if isinstance(e, httpx.HTTPStatusError):
                 response_text = e.response.text
-                if 400 <= e.response.status_code < 500 and e.response.status_code not in (408, 429):
+                if (
+                    400 <= e.response.status_code < 500
+                    and e.response.status_code not in (408, 429)
+                    and not (retry_status and retry_status(e.response))
+                ):
                     # The server's reply says what was wrong with the request (e.g. an expanded multimodal prompt
                     # past the engine's context length); the status line alone does not.
                     raise httpx.HTTPStatusError(
@@ -425,6 +437,7 @@ def _init_ray_distributed_post(args):
             headers=None,
             response_decoder=None,
             response_timeout=None,
+            retry_status=None,
         ):
             return await _post(
                 self._client,
@@ -435,6 +448,7 @@ def _init_ray_distributed_post(args):
                 headers=headers,
                 response_decoder=response_decoder,
                 response_timeout=response_timeout,
+                retry_status=retry_status,
             )
 
     # Create actors per node
@@ -476,7 +490,14 @@ def _rollout_client() -> httpx.AsyncClient:
 
 # TODO may generalize the name since it now contains http DELETE/GET etc (with retries and remote-execution)
 async def post(
-    url, payload, max_retries=60, action="post", headers=None, response_decoder=None, response_timeout=None
+    url,
+    payload,
+    max_retries=60,
+    action="post",
+    headers=None,
+    response_decoder=None,
+    response_timeout=None,
+    retry_status=None,
 ):
     # If distributed mode is enabled and actors exist, dispatch via Ray.
     if _distributed_post_enabled and _post_actors:
@@ -491,6 +512,7 @@ async def post(
                     headers=headers,
                     response_decoder=response_decoder,
                     response_timeout=response_timeout,
+                    retry_status=retry_status,
                 )
         except ResponseDecodeError:
             # A completed decoder failure is not an actor outage; do not replay it locally.
@@ -511,6 +533,7 @@ async def post(
         headers=headers,
         response_decoder=response_decoder,
         response_timeout=response_timeout,
+        retry_status=retry_status,
     )
 
 
